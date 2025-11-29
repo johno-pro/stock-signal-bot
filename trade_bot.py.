@@ -1,0 +1,442 @@
+import os
+import time
+from datetime import datetime, timedelta
+import pandas as pd
+import numpy as np
+from polygon import RESTClient
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score
+import warnings
+warnings.filterwarnings('ignore')
+
+# Set your Polygon API key here (get free at polygon.io)
+API_KEY = os.getenv('POLYGON_API_KEY')  # Set in GitHub Secrets or env
+if not API_KEY:
+    raise ValueError("Set POLYGON_API_KEY env var!")
+
+client = RESTClient(api_key=API_KEY)
+
+# Config: Stocks to scan (US; add UK like 'LLOY.L' for LSE)
+STOCKS = ['AAPL', 'TSLA', 'GOOGL', 'MSFT', 'AMZN']  # Edit to add more
+
+# Strategy params (tune for more/fewer signals)
+SHORT_WINDOW = 20  # Minutes for short MA/BB
+LONG_WINDOW = 50   # Minutes for long MA
+MIN_SIGNAL_GAP = 30  # Min minutes between signals (anti-spam)
+
+# RSI params
+RSI_PERIOD = 14
+OVERSOLD = 35  # Loosened for more signals
+OVERBOUGHT = 70
+
+# Stochastic params
+STOCH_K_PERIOD = 14
+STOCH_D_PERIOD = 3
+STOCH_OVERSOLD = 20
+STOCH_OVERBOUGHT = 80
+
+# ML params
+ML_LOOKBACK_DAYS = 30  # Days for training data
+ML_FEATURES = ['short_ma_diff', 'long_ma_diff', 'rsi', 'volume_return', 'bb_percent', 'macd', 'stoch_k_diff']
+
+# News sentiment keywords (simple: expand as needed)
+BULLISH_WORDS = ['growth', 'up', 'buy', 'strong', 'surge', 'beat', 'rally']
+BEARISH_WORDS = ['decline', 'down', 'sell', 'weak', 'drop', 'miss', 'crash']
+
+# Recent politician trades (last 60 days as of 2025-11-29; sourced from disclosures)
+POLITICIAN_TRADES = {
+    'AAPL': [],  # No major recent
+    'TSLA': [{'politician': 'Lisa McClain', 'party': 'R', 'date': '2025-10-30', 'action': 'SELL', 'amount': 8000}],
+    'GOOGL': [{'politician': 'Tommy Tuberville', 'party': 'R', 'date': '2025-10-07', 'action': 'SELL', 'amount': 32500}],
+    'MSFT': [{'politician': 'Tommy Tuberville', 'party': 'R', 'date': '2025-10-07', 'action': 'SELL', 'amount': 32500}],
+    'AMZN': []  # No major recent
+}
+
+# Track positions, models, last train, outcomes log
+positions = {stock: 0 for stock in STOCKS}
+models = {}  # {stock: model}
+full_dfs = {}  # {stock: full historical df for retrain}
+last_train_dates = {stock: None for stock in STOCKS}
+outcome_logs = {stock: [] for stock in STOCKS}  # List of (features, actual_outcome)
+train_summary = {}
+
+def calculate_rsi(prices, window=14):
+    """Calculate RSI manually."""
+    delta = prices.diff()
+    gain = delta.where(delta > 0, 0).rolling(window=window).mean()
+    loss = -delta.where(delta < 0, 0).rolling(window=window).mean()
+    rs = gain / loss
+    rsi = 100 - (100 / (1 + rs))
+    return rsi
+
+def calculate_macd(prices, fast=12, slow=26, signal=9):
+    """Calculate MACD histogram manually."""
+    ema_fast = prices.ewm(span=fast).mean()
+    ema_slow = prices.ewm(span=slow).mean()
+    macd = ema_fast - ema_slow
+    signal_line = macd.ewm(span=signal).mean()
+    return macd - signal_line
+
+def calculate_bollinger(close, window=20, num_std=2):
+    """Calculate BB %B."""
+    sma = close.rolling(window=window).mean()
+    std = close.rolling(window=window).std()
+    upper = sma + (std * num_std)
+    lower = sma - (std * num_std)
+    bb_percent = (close - lower) / (upper - lower)
+    return bb_percent
+
+def calculate_stochastic(high, low, close, k_period=14, d_period=3):
+    """Calculate Stochastic %K and %D."""
+    lowest_low = low.rolling(window=k_period).min()
+    highest_high = high.rolling(window=k_period).max()
+    percent_k = 100 * (close - lowest_low) / (highest_high - lowest_low)
+    percent_d = percent_k.rolling(window=d_period).mean()
+    return percent_k, percent_d
+
+def get_news_sentiment(ticker, days_back=1, live=True):
+    """Fetch recent news and simple sentiment score (-1 to +1)."""
+    if not live:  # Skip news for backtest to avoid rate limits
+        return 0.0
+    end_date = datetime.now() - timedelta(days=days_back)
+    start_date = end_date - timedelta(days=1)
+    
+    news = list(client.list_ticker_news(ticker, params={
+        'published_utc.gte': start_date.strftime('%Y-%m-%d'),
+        'published_utc.lte': end_date.strftime('%Y-%m-%d'),
+        'limit': 5
+    }))
+    if not news:
+        return 0.0
+    
+    score = 0
+    for article in news:
+        title = article.title.lower()
+        bull_count = sum(1 for word in BULLISH_WORDS if word in title)
+        bear_count = sum(1 for word in BEARISH_WORDS if word in title)
+        score += (bull_count - bear_count) / len(news)
+    
+    time.sleep(12)  # Pace for rate limit
+    return np.clip(score, -1, 1)
+
+def get_historical_data(ticker, days_back=30):
+    """Fetch 1-min bars with high/low/volume for last N days."""
+    end_date = datetime.now() - timedelta(days=1)
+    start_date = end_date - timedelta(days=days_back)
+    
+    all_aggs = []
+    current_start = start_date
+    while current_start < end_date:
+        current_end = min(current_start + timedelta(days=2), end_date)
+        aggs = client.get_aggs(
+            ticker, 1, 'minute',
+            current_start.strftime('%Y-%m-%d'), current_end.strftime('%Y-%m-%d'),
+            limit=50000, sort='asc'
+        )
+        all_aggs.extend(aggs)
+        current_start = current_end + timedelta(days=1)
+        time.sleep(12)  # Pace for rate limit (5/min)
+    
+    if not all_aggs:
+        return None
+    
+    df = pd.DataFrame([
+        {'timestamp': agg.timestamp / 1000, 'close': agg.close, 'high': agg.high, 'low': agg.low, 'volume': agg.volume}
+        for agg in all_aggs
+    ])
+    df['timestamp'] = pd.to_datetime(df['timestamp'], unit='s')
+    df.set_index('timestamp', inplace=True)
+    df.sort_index(inplace=True)
+    return df
+
+def prepare_ml_features(df):
+    """Engineer features and target."""
+    df = df.copy()
+    df['returns'] = df['close'].pct_change()
+    df['volume_return'] = df['volume'].pct_change()
+    
+    df['short_ma'] = df['close'].rolling(window=SHORT_WINDOW).mean()
+    df['long_ma'] = df['close'].rolling(window=LONG_WINDOW).mean()
+    df['short_ma_diff'] = (df['short_ma'] - df['close']) / df['close']
+    df['long_ma_diff'] = (df['long_ma'] - df['close']) / df['close']
+    
+    df['rsi'] = calculate_rsi(df['close'], RSI_PERIOD)
+    df['bb_percent'] = calculate_bollinger(df['close'], SHORT_WINDOW)
+    df['macd'] = calculate_macd(df['close'])
+    
+    df['stoch_k'], df['stoch_d'] = calculate_stochastic(df['high'], df['low'], df['close'], STOCH_K_PERIOD, STOCH_D_PERIOD)
+    df['stoch_k_diff'] = df['stoch_k'] - df['stoch_d']
+    
+    # Target: 1 if next close > current
+    df['target'] = (df['close'].shift(-1) > df['close']).astype(int)
+    
+    df = df.dropna()
+    
+    features = df[ML_FEATURES]
+    target = df['target']
+    
+    return features, target, df
+
+def train_ml_model(ticker):
+    """Train RandomForest on historical data."""
+    print(f"Training ML for {ticker}...")
+    df = get_historical_data(ticker, ML_LOOKBACK_DAYS)
+    if df is None or len(df) < 1000:
+        print(f"Insufficient data for {ticker} (len: {len(df) if df is not None else 0})")
+        return None, None
+    
+    features, target, full_df = prepare_ml_features(df)
+    
+    if len(features) < 100:
+        print(f"Too few samples for {ticker} ML training")
+        return None, None
+    
+    X_train, X_test, y_train, y_test = train_test_split(features, target, test_size=0.2, random_state=42)
+    
+    model = RandomForestClassifier(n_estimators=50, random_state=42, max_depth=5)
+    model.fit(X_train, y_train)
+    
+    train_acc = accuracy_score(y_train, model.predict(X_train))
+    test_acc = accuracy_score(y_test, model.predict(X_test))
+    
+    train_summary[ticker] = f"Train: {train_acc:.3f}, Test: {test_acc:.3f}"
+    print(f"{ticker} ML: {train_summary[ticker]}")
+    
+    return model, full_df
+
+def incremental_retrain(ticker):
+    """Quick retrain with new outcomes."""
+    if ticker not in outcome_logs or not outcome_logs[ticker]:
+        return
+    model, full_df = train_ml_model(ticker)  # Full retrain for now
+    if model:
+        models[ticker] = model
+        full_dfs[ticker] = full_df
+
+def check_politician_filter(ticker, action):
+    """Filter: For BUY, veto if recent congress SELL >50k."""
+    recent_trades = POLITICIAN_TRADES.get(ticker, [])
+    recent_sells = [t for t in recent_trades if t['action'] == 'SELL' and t['amount'] > 50000 and (datetime.now() - datetime.strptime(t['date'], '%Y-%m-%d')).days <= 30]
+    if action == 'BUY' and recent_sells:
+        print(f"⚠️ Veto BUY {ticker}: Recent congress sell by {recent_sells[0]['politician']} (${recent_sells[0]['amount']})")
+        return False
+    return True
+
+def get_intraday_data(ticker, days_back=0):
+    """Fetch 1-min bars with high/low/volume."""
+    end_date = datetime.now() - timedelta(days=days_back)
+    start_date = end_date.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_date = end_date.replace(hour=23, minute=59, second=59, microsecond=999999)
+    
+    aggs = client.get_aggs(
+        ticker, 1, 'minute',
+        start_date.strftime('%Y-%m-%d'), end_date.strftime('%Y-%m-%d'),
+        limit=50000, sort='asc'
+    )
+    time.sleep(12)  # Pace for rate limit
+    if not aggs:
+        return None
+    
+    df = pd.DataFrame([
+        {'timestamp': agg.timestamp / 1000, 'close': agg.close, 'high': agg.high, 'low': agg.low, 'volume': agg.volume}
+        for agg in aggs
+    ])
+    df['timestamp'] = pd.to_datetime(df['timestamp'], unit='s')
+    df.set_index('timestamp', inplace=True)
+    return df
+
+def generate_ml_features(df):
+    """Generate current features for ML."""
+    df = df.copy()
+    df['returns'] = df['close'].pct_change()
+    df['volume_return'] = df['volume'].pct_change()
+    
+    df['short_ma'] = df['close'].rolling(window=SHORT_WINDOW).mean()
+    df['long_ma'] = df['close'].rolling(window=LONG_WINDOW).mean()
+    df['short_ma_diff'] = (df['short_ma'] - df['close']) / df['close']
+    df['long_ma_diff'] = (df['long_ma'] - df['close']) / df['close']
+    
+    df['rsi'] = calculate_rsi(df['close'], RSI_PERIOD)
+    df['bb_percent'] = calculate_bollinger(df['close'], SHORT_WINDOW)
+    df['macd'] = calculate_macd(df['close'])
+    
+    df['stoch_k'], df['stoch_d'] = calculate_stochastic(df['high'], df['low'], df['close'], STOCH_K_PERIOD, STOCH_D_PERIOD)
+    df['stoch_k_diff'] = df['stoch_k'] - df['stoch_d']
+    
+    df = df.dropna()
+    if df.empty:
+        return None
+    
+    return df[ML_FEATURES].iloc[-1:]
+
+def generate_signals(df, ticker, live=True):
+    """MA crossover with RSI + Stoch + ML + sentiment + politician filter."""
+    if df is None or len(df) < max(LONG_WINDOW, RSI_PERIOD, STOCH_K_PERIOD):
+        return pd.DataFrame()
+    
+    df = df.copy()
+    df['short_ma'] = df['close'].rolling(window=SHORT_WINDOW).mean()
+    df['long_ma'] = df['close'].rolling(window=LONG_WINDOW).mean()
+    df['signal'] = np.where(df['short_ma'] > df['long_ma'], 1, 0)
+    df['signal'] = df['signal'].fillna(0)
+    df['position'] = df['signal'].diff().fillna(0)
+    
+    signals = df[df['position'] != 0].copy()
+    if signals.empty:
+        return pd.DataFrame()
+    
+    df['rsi'] = calculate_rsi(df['close'], RSI_PERIOD)
+    df['stoch_k'], df['stoch_d'] = calculate_stochastic(df['high'], df['low'], df['close'], STOCH_K_PERIOD, STOCH_D_PERIOD)
+    
+    model = models.get(ticker)
+    sentiment = get_news_sentiment(ticker, live=live)
+    
+    filtered_signals = pd.DataFrame()
+    for idx, row in signals.iterrows():
+        if pd.isna(df.loc[idx, 'rsi']) or pd.isna(df.loc[idx, 'stoch_k']):
+            continue
+        action = 'BUY' if row['position'] == 1 else 'SELL'
+        rsi_val = df.loc[idx, 'rsi']
+        stoch_k = df.loc[idx, 'stoch_k']
+        stoch_d = df.loc[idx, 'stoch_d']
+        stoch_cross_up = (action == 'BUY' and stoch_k > stoch_d and df.shift(1).loc[idx, 'stoch_k'] <= df.shift(1).loc[idx, 'stoch_d']) if not pd.isna(df.shift(1).loc[idx, 'stoch_k']) else False
+        stoch_cross_down = (action == 'SELL' and stoch_k < stoch_d and df.shift(1).loc[idx, 'stoch_k'] >= df.shift(1).loc[idx, 'stoch_d']) if not pd.isna(df.shift(1).loc[idx, 'stoch_k']) else False
+        
+        # RSI + Stoch filter
+        stoch_ok = (action == 'BUY' and stoch_k < STOCH_OVERSOLD and stoch_cross_up) or (action == 'SELL' and stoch_k > STOCH_OVERBOUGHT and stoch_cross_down)
+        if not ((action == 'BUY' and rsi_val < OVERSOLD) or (action == 'SELL' and rsi_val > OVERBOUGHT)) or not stoch_ok:
+            continue
+        
+        # Sentiment filter (bullish for buy)
+        if action == 'BUY' and sentiment <= 0:
+            continue
+        
+        # Politician filter
+        if not check_politician_filter(ticker, action):
+            continue
+        
+        # ML filter
+        ml_pred = None
+        if model is not None:
+            sub_df = df[df.index <= idx].tail(LONG_WINDOW + max(RSI_PERIOD, STOCH_K_PERIOD) + 20)
+            if len(sub_df) > len(ML_FEATURES):
+                feat_row = generate_ml_features(sub_df)
+                if feat_row is not None:
+                    ml_pred = model.predict(feat_row)[0]
+                    if not ((action == 'BUY' and ml_pred == 1) or (action == 'SELL' and ml_pred == 0)):
+                        continue
+        
+        new_row = pd.DataFrame({
+            'action': [action], 'price': [row['close']], 'rsi': [rsi_val],
+            'stoch_k': [stoch_k], 'ml_pred': [ml_pred] if ml_pred is not None else [None],
+            'sentiment': [sentiment]
+        }, index=[idx])
+        filtered_signals = pd.concat([filtered_signals, new_row])
+    
+    return filtered_signals
+
+def train_all_models(force=False):
+    """Train or retrain if new day."""
+    today = datetime.now().date()
+    for stock in STOCKS:
+        if force or last_train_dates[stock] != today:
+            model, full_df = train_ml_model(stock)
+            if model:
+                models[stock] = model
+                full_dfs[stock] = full_df
+                last_train_dates[stock] = today
+            else:
+                print(f"Failed to train {stock}")
+
+def log_outcome(stock, features, actual):
+    """Log for future retrain."""
+    outcome_logs[stock].append((features, actual))
+    if len(outcome_logs[stock]) > 100:  # Keep recent
+        outcome_logs[stock] = outcome_logs[stock][-100:]
+
+def run_scan(live=True, days_back=0):
+    """Main loop."""
+    last_incremental = datetime.now()  # For 4hr retrains
+    while True:
+        current_time = datetime.now()
+        # Market hours check (9:30-16:00 ET, Mon-Fri; simplified to hour) - SKIP FOR BACKTEST
+        if live and not (current_time.weekday() < 5 and 9 <= current_time.hour < 16):
+            time.sleep(300)
+            continue
+        
+        # Daily retrain
+        train_all_models()
+        
+        # Incremental every 4 hours
+        if live and (current_time - last_incremental).total_seconds() > 4*3600:
+            for stock in STOCKS:
+                incremental_retrain(stock)
+            last_incremental = current_time
+        
+        print(f"\n--- Scan at {current_time.strftime('%Y-%m-%d %H:%M:%S')} ---")
+        daily_signals = {}
+        
+        for stock in STOCKS:
+            df = get_intraday_data(stock, days_back)
+            if df is None:
+                print(f"No data for {stock}")
+                continue
+            
+            signals = generate_signals(df, stock, live=live)
+            
+            if not signals.empty:
+                recent_signals = signals[signals.index > (current_time - timedelta(minutes=MIN_SIGNAL_GAP))]
+                if not recent_signals.empty:
+                    last_signal_time = daily_signals.get(stock, pd.DatetimeIndex([])).index.max() if daily_signals.get(stock) else None
+                    new_signals = recent_signals[recent_signals.index > last_signal_time] if last_signal_time else recent_signals
+                    if not new_signals.empty:
+                        for idx, row in new_signals.iterrows():
+                            action = row['action']
+                            price = row['price']
+                            rsi_val = row['rsi']
+                            stoch_val = row['stoch_k']
+                            ml_str = f" (ML: {row['ml_pred']})" if row['ml_pred'] is not None else ""
+                            sent_str = f" (Sent: {row['sentiment']:.2f})"
+                            if action == 'BUY' and positions[stock] == 0:
+                                positions[stock] = 1
+                                # Log for future: Predict next outcome
+                                next_idx = df.index.get_loc(idx) + 1
+                                next_close = df['close'].iloc[next_idx] if next_idx < len(df) else price
+                                actual_out = 1 if next_close > price else 0
+                                feat_row = generate_ml_features(df[df.index <= idx])
+                                if feat_row is not None:
+                                    log_outcome(stock, feat_row.iloc[0], actual_out)
+                                print(f"🚀 {action} {stock} at ${price:.2f} (RSI: {rsi_val:.1f}, Stoch: {stoch_val:.1f}){ml_str}{sent_str} ({idx.strftime('%H:%M')}) - Go long!")
+                            elif action == 'SELL' and positions[stock] == 1:
+                                positions[stock] = 0
+                                print(f"💸 {action} {stock} at ${price:.2f} (RSI: {rsi_val:.1f}, Stoch: {stoch_val:.1f}){ml_str}{sent_str} ({idx.strftime('%H:%M')}) - Exit!")
+                            else:
+                                print(f"ℹ️ {action} signal for {stock} ignored (position: {positions[stock]})")
+                        daily_signals[stock] = signals
+        
+        if days_back > 0:  # Backtest mode, show summary
+            print("\nDaily Summary:")
+            for stock, sigs in daily_signals.items():
+                buys = len(sigs[sigs['action'] == 'BUY'])
+                sells = len(sigs[sigs['action'] == 'SELL'])
+                print(f"{stock}: {buys} buys, {sells} sells")
+        
+        if not live:
+            break
+        
+        time.sleep(60)
+
+# Run it!
+train_all_models(force=True)  # Initial train
+print("\nML Training Summary:")
+for stock, acc in train_summary.items():
+    print(f"{stock}: {acc}")
+mode = input("Live mode? (y/n, or 'backtest' for historical): ").strip().lower()
+if mode == 'backtest':
+    date_str = input("Date (YYYY-MM-DD): ").strip()
+    days_back = (datetime.now() - datetime.strptime(date_str, '%Y-%m-%d')).days
+    print(f"Backtesting on {date_str} ({days_back} days back)")
+    run_scan(live=False, days_back=days_back)
+else:
+    run_scan(live=True)
